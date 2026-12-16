@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <iostream>
 #include <string>
+#include <vector>
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -29,6 +30,21 @@ int main(int argc, char** argv) {
     cv::morphologyEx(mask, maskMorph, cv::MORPH_OPEN, kernel);
     cv::morphologyEx(maskMorph, mask, cv::MORPH_CLOSE, kernel);
     cv::imwrite("output/mask_morph_img1.png", mask);
+
+    // 2.5 填补 mask 内部的洞（高光可能形成洞），同时去掉微小噪点
+    std::vector<std::vector<cv::Point>> cleanContours;
+    cv::findContours(mask.clone(), cleanContours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+
+    std::vector<std::vector<cv::Point>> goodContours;
+    for (const auto& c : cleanContours) {
+        if (cv::contourArea(c) < 1000) continue;
+        goodContours.push_back(c);
+    }
+
+    cv::Mat cleanMask = cv::Mat::zeros(mask.size(), CV_8UC1);
+    cv::drawContours(cleanMask, goodContours, -1, cv::Scalar(255), cv::FILLED);
+    mask = cleanMask;
+    cv::imwrite("output/mask_clean_img1.png", mask);
 
     // 3. 距离变换：球心处值最大
     cv::Mat dist;
