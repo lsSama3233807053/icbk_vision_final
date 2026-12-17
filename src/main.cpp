@@ -119,8 +119,8 @@ int main(int argc, char** argv) {
                   << " 平均亮V=" << meanV << "\n";
 
         // 过滤假圆
-        if (innerFrac < 0.60) continue;
-        if (outerFrac > 0.50) continue;
+        if (innerFrac < 0.80) continue;
+        if (outerFrac > 0.31) continue;
         if (meanV > 200.0) continue;
 
         ++count;
