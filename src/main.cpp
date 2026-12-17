@@ -1,5 +1,4 @@
 #include <opencv2/opencv.hpp>
-#include <algorithm>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -16,27 +15,34 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::string path = argv[1];
+    size_t slash = path.find_last_of("/\\");
+    std::string fileName = (slash == std::string::npos)
+                               ? path
+                               : path.substr(slash + 1);
+    size_t dot = fileName.find_last_of('.');
+    std::string baseName = (dot == std::string::npos)
+                               ? fileName
+                               : fileName.substr(0, dot);
+
     std::cout << "OpenCV: " << CV_VERSION << "\n";
     std::cout << "图像尺寸: " << src.cols << " x " << src.rows << "\n";
 
-    // 1. HSV 绿色区域
+    // 1. 绿色 mask
     cv::Mat hsv, mask;
     cv::cvtColor(src, hsv, cv::COLOR_BGR2HSV);
     cv::inRange(hsv, cv::Scalar(22, 40, 60), cv::Scalar(38, 255, 255), mask);
 
-    // 2. 形态学：去小噪点、补小洞
     cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5));
     cv::Mat maskMorph;
     cv::morphologyEx(mask, maskMorph, cv::MORPH_OPEN, kernel);
     cv::morphologyEx(maskMorph, mask, cv::MORPH_CLOSE, kernel);
-    cv::imwrite("output/mask_morph_img1.png", mask);
 
-    // 2.5 填补 mask 内部的洞（高光可能形成洞），同时去掉微小噪点
-    std::vector<std::vector<cv::Point>> cleanContours;
-    cv::findContours(mask.clone(), cleanContours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(mask.clone(), contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
 
     std::vector<std::vector<cv::Point>> goodContours;
-    for (const auto& c : cleanContours) {
+    for (const auto& c : contours) {
         if (cv::contourArea(c) < 1000) continue;
         goodContours.push_back(c);
     }
@@ -44,65 +50,88 @@ int main(int argc, char** argv) {
     cv::Mat cleanMask = cv::Mat::zeros(mask.size(), CV_8UC1);
     cv::drawContours(cleanMask, goodContours, -1, cv::Scalar(255), cv::FILLED);
     mask = cleanMask;
-    cv::imwrite("output/mask_clean_img1.png", mask);
+    cv::imwrite("output/mask_clean_" + baseName + ".png", mask);
 
-    // 3. 距离变换：球心处值最大
-    cv::Mat dist;
-    cv::distanceTransform(mask, dist, cv::DIST_L2, 5);
+    std::vector<cv::Mat> hsvChannels;
+    cv::split(hsv, hsvChannels);
+    cv::Mat vChannel = hsvChannels[2];
 
-    double minDist = 0.0, maxDist = 0.0;
-    cv::minMaxLoc(dist, &minDist, &maxDist);
-    std::cout << "距离变换最大值: " << maxDist << "\n";
+    // 2. 灰度图 + 模糊
+    cv::Mat gray;
+    cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+    cv::GaussianBlur(gray, gray, cv::Size(9, 9), 2);
 
-    // 4. 取距离峰作为种子
-    const double seedRatio = 0.5;
-    cv::Mat seedMask;
-    cv::threshold(dist, seedMask, seedRatio * maxDist, 255, cv::THRESH_BINARY);
-    seedMask.convertTo(seedMask, CV_8U);
-    cv::imwrite("output/seeds_img1.png", seedMask);
+    // 3. Hough 候选圆
+    std::vector<cv::Vec3f> circles;
+    cv::HoughCircles(gray, circles, cv::HOUGH_GRADIENT,
+                     1.2, 90, 100, 30, 40, 85);
 
-    cv::Mat labels;
-    int labelCount = cv::connectedComponents(seedMask, labels);
-    std::cout << "种子数量: " << (labelCount - 1) << "\n";
+    std::cout << "Hough 候选圆数量: " << circles.size() << "\n";
 
-    // 5. 构造 watershed 的 markers
-    // 0 = 未知；1 = 背景；2 及以后 = 每个球的种子
-    cv::Mat markers = labels + 1;
-
-    cv::Mat nonSeedMask = (labels == 0);
-    cv::Mat insideMask = (mask > 0);
-    cv::Mat unknownMask;
-    cv::bitwise_and(nonSeedMask, insideMask, unknownMask);
-    markers.setTo(0, unknownMask);
-
-    // 6. 分水岭分割
-    cv::watershed(src, markers);
-
-    // 7. 一个标签区域 = 一个球
     cv::Mat result = src.clone();
     int count = 0;
 
-    for (int label = 2; label <= labelCount; ++label) {
-        cv::Mat region = (markers == label);
-        int area = cv::countNonZero(region);
-        if (area == 0) continue;
+    for (size_t i = 0; i < circles.size(); ++i) {
+        cv::Point center(cvRound(circles[i][0]), cvRound(circles[i][1]));
+        int radius = cvRound(circles[i][2]);
 
-        cv::Rect box = cv::boundingRect(region);
+        // 圆内部：绿色比例
+        cv::Mat innerMask = cv::Mat::zeros(mask.size(), CV_8UC1);
+        cv::circle(innerMask, center, radius, cv::Scalar(255), cv::FILLED);
 
-        std::cout << "区域 " << (label - 1)
-                  << ": 面积=" << area
-                  << " bbox=(" << box.x << "," << box.y << ","
-                  << box.width << "," << box.height << ")\n";
+        int innerTotal = cv::countNonZero(innerMask);
+        cv::Mat innerGreenMask;
+        cv::bitwise_and(mask, innerMask, innerGreenMask);
+        int innerGreen = cv::countNonZero(innerGreenMask);
+        double innerFrac = (innerTotal > 0)
+                               ? (double)innerGreen / (double)innerTotal
+                               : 0.0;
+
+        // 圆外一圈：1.15R 到 1.4R 的环带里，绿色比例
+        int rInner = (int)(radius * 1.15);
+        int rOuter = (int)(radius * 1.4);
+
+        cv::Mat outerMask = cv::Mat::zeros(mask.size(), CV_8UC1);
+        cv::circle(outerMask, center, rOuter, cv::Scalar(255), cv::FILLED);
+
+        cv::Mat innerBoundMask = cv::Mat::zeros(mask.size(), CV_8UC1);
+        cv::circle(innerBoundMask, center, rInner, cv::Scalar(255), cv::FILLED);
+
+        cv::Mat annulus;
+        cv::subtract(outerMask, innerBoundMask, annulus);
+
+        int outerTotal = cv::countNonZero(annulus);
+        cv::Mat outerGreenMask;
+        cv::bitwise_and(mask, annulus, outerGreenMask);
+        int outerGreen = cv::countNonZero(outerGreenMask);
+        double outerFrac = (outerTotal > 0)
+                               ? (double)outerGreen / (double)outerTotal
+                               : 0.0;
+
+        // 圆内平均亮度
+        double meanV = cv::mean(vChannel, innerMask)[0];
+
+        std::cout << "圆 " << (i + 1)
+                  << ": 中心=(" << center.x << "," << center.y << ")"
+                  << " 半径=" << radius
+                  << " 内部绿色=" << innerFrac
+                  << " 外部绿色=" << outerFrac
+                  << " 平均亮V=" << meanV << "\n";
+
+        // 过滤假圆
+        if (innerFrac < 0.60) continue;
+        if (outerFrac > 0.50) continue;
+        if (meanV > 200.0) continue;
 
         ++count;
-        cv::rectangle(result, box, cv::Scalar(0, 0, 255), 3);
+        cv::circle(result, center, radius, cv::Scalar(0, 0, 255), 3);
         cv::putText(result, std::to_string(count),
-                    cv::Point(box.x, std::max(box.y - 10, 20)),
-                    cv::FONT_HERSHEY_SIMPLEX, 1.0, cv::Scalar(0, 255, 255), 2);
+                    cv::Point(center.x - 20, center.y + 10),
+                    cv::FONT_HERSHEY_SIMPLEX, 1.0,
+                    cv::Scalar(0, 255, 255), 2);
     }
 
-    std::cout << "分水岭球数: " << count << "\n";
-    cv::imwrite("output/result_img1.png", result);
-
+    std::cout << "Hough 球数: " << count << "\n";
+    cv::imwrite("output/result_" + baseName + ".png", result);
     return 0;
 }
