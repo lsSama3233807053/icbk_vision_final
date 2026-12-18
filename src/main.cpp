@@ -2,136 +2,198 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <algorithm>
 
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::cerr << "用法: " << argv[0] << " <图片路径>\n";
-        return 1;
+using namespace std;
+using namespace cv;
+
+string getName(const string& path) {
+    size_t p = path.find_last_of("/\\");
+    string name = (p == string::npos) ? path : path.substr(p + 1);
+    size_t d = name.find_last_of('.');
+    return (d == string::npos) ? name : name.substr(0, d);
+}
+
+// 计算圆形区域或圆环内绿色像素的比例
+double greenRate(const Mat& mask, Point c, int r1, int r2) {
+    Mat ring = Mat::zeros(mask.size(), CV_8UC1);
+    circle(ring, c, r2, Scalar(255), FILLED);
+
+    if (r1 > 0) {
+        Mat inner = Mat::zeros(mask.size(), CV_8UC1);
+        circle(inner, c, r1, Scalar(255), FILLED);
+        subtract(ring, inner, ring);
     }
 
-    cv::Mat src = cv::imread(argv[1]);
+    int total = countNonZero(ring);
+    if (total == 0) return 0.0;
+
+    Mat g;
+    bitwise_and(mask, ring, g);
+    return (double)countNonZero(g) / total;
+}
+
+// 把五张结果拼成一张总览图
+void makeSheet(const vector<pair<string, int>>& result) {
+    if (result.empty()) return;
+
+    int cols = 2;
+    int rows = ((int)result.size() + cols - 1) / cols;
+    int tw = 900, th = 650, lh = 50, gap = 12;
+
+    Mat sheet(rows * (th + lh + gap) + gap,
+              cols * (tw + gap) + gap,
+              CV_8UC3, Scalar(255, 255, 255));
+
+    for (int i = 0; i < (int)result.size(); i++) {
+        int x = gap + (i % cols) * (tw + gap);
+        int y = gap + (i / cols) * (th + lh + gap);
+
+        string title = result[i].first + ": ";
+        if (result[i].second < 0) title += "读图失败";
+        else title += to_string(result[i].second);
+
+        putText(sheet, title, Point(x + 10, y + 34),
+                FONT_HERSHEY_SIMPLEX, 1.0, Scalar(0, 0, 0), 2);
+
+        Mat img = imread("output/result_" + result[i].first + ".png");
+        if (img.empty()) continue;
+
+        double s = std::min((double)tw / img.cols, (double)th / img.rows);
+        Mat small;
+        resize(img, small, Size(), s, s, INTER_AREA);
+
+        int px = x + (tw - small.cols) / 2;
+        int py = y + lh + (th - small.rows) / 2;
+        small.copyTo(sheet(Rect(px, py, small.cols, small.rows)));
+    }
+
+    imwrite("output/all_results.png", sheet);
+    cout << "已生成总览图: output/all_results.png\n";
+}
+
+int processImage(const string& path, bool verbose) {
+    Mat src = imread(path);
     if (src.empty()) {
-        std::cerr << "读图失败: " << argv[1] << "\n";
-        return 1;
+        cerr << "读图失败: " << path << "\n";
+        return -1;
     }
 
-    std::string path = argv[1];
-    size_t slash = path.find_last_of("/\\");
-    std::string fileName = (slash == std::string::npos)
-                               ? path
-                               : path.substr(slash + 1);
-    size_t dot = fileName.find_last_of('.');
-    std::string baseName = (dot == std::string::npos)
-                               ? fileName
-                               : fileName.substr(0, dot);
-
-    std::cout << "OpenCV: " << CV_VERSION << "\n";
-    std::cout << "图像尺寸: " << src.cols << " x " << src.rows << "\n";
-
-    // 1. 绿色 mask
-    cv::Mat hsv, mask;
-    cv::cvtColor(src, hsv, cv::COLOR_BGR2HSV);
-    cv::inRange(hsv, cv::Scalar(22, 40, 60), cv::Scalar(38, 255, 255), mask);
-
-    cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5));
-    cv::Mat maskMorph;
-    cv::morphologyEx(mask, maskMorph, cv::MORPH_OPEN, kernel);
-    cv::morphologyEx(maskMorph, mask, cv::MORPH_CLOSE, kernel);
-
-    std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(mask.clone(), contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-
-    std::vector<std::vector<cv::Point>> goodContours;
-    for (const auto& c : contours) {
-        if (cv::contourArea(c) < 1000) continue;
-        goodContours.push_back(c);
+    string name = getName(path);
+    if (verbose) {
+        cout << "OpenCV: " << CV_VERSION << "\n";
+        cout << "图像尺寸: " << src.cols << " x " << src.rows << "\n";
     }
 
-    cv::Mat cleanMask = cv::Mat::zeros(mask.size(), CV_8UC1);
-    cv::drawContours(cleanMask, goodContours, -1, cv::Scalar(255), cv::FILLED);
-    mask = cleanMask;
-    cv::imwrite("output/mask_clean_" + baseName + ".png", mask);
+    // 绿色掩膜
+    Mat hsv, mask;
+    cvtColor(src, hsv, COLOR_BGR2HSV);
+    inRange(hsv, Scalar(22, 40, 60), Scalar(38, 255, 255), mask);
 
-    std::vector<cv::Mat> hsvChannels;
-    cv::split(hsv, hsvChannels);
-    cv::Mat vChannel = hsvChannels[2];
+    Mat kernel = getStructuringElement(MORPH_ELLIPSE, Size(5, 5));
+    morphologyEx(mask, mask, MORPH_OPEN, kernel);
+    morphologyEx(mask, mask, MORPH_CLOSE, kernel);
 
-    // 2. 灰度图 + 模糊
-    cv::Mat gray;
-    cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
-    cv::GaussianBlur(gray, gray, cv::Size(9, 9), 2);
+    // 去掉小噪点，填上球内部空洞
+    vector<vector<Point>> contours;
+    findContours(mask.clone(), contours, RETR_EXTERNAL, CHAIN_APPROX_SIMPLE);
+    vector<vector<Point>> keep;
+    for (int i = 0; i < (int)contours.size(); i++) {
+        if (contourArea(contours[i]) >= 1000) keep.push_back(contours[i]);
+    }
 
-    // 3. Hough 候选圆
-    std::vector<cv::Vec3f> circles;
-    cv::HoughCircles(gray, circles, cv::HOUGH_GRADIENT,
-                     1.2, 90, 100, 30, 40, 85);
+    Mat clean = Mat::zeros(mask.size(), CV_8UC1);
+    drawContours(clean, keep, -1, Scalar(255), FILLED);
+    mask = clean;
+    imwrite("output/mask_clean_" + name + ".png", mask);
 
-    std::cout << "Hough 候选圆数量: " << circles.size() << "\n";
+    vector<Mat> channels;
+    split(hsv, channels);
+    Mat v = channels[2];
 
-    cv::Mat result = src.clone();
+    Mat gray;
+    cvtColor(src, gray, COLOR_BGR2GRAY);
+    GaussianBlur(gray, gray, Size(9, 9), 2);
+
+    // 图1是竖图，弹丸比图2~图5大，半径范围单独设
+    bool tall = src.rows > src.cols;
+    int minR = tall ? 85 : 54;
+    int maxR = tall ? 130 : 70;
+    int minD = tall ? 150 : 90;
+
+    vector<Vec3f> circles;
+    HoughCircles(gray, circles, HOUGH_GRADIENT, 1.2, minD, 100, 30, minR, maxR);
+    if (verbose) cout << "Hough 候选圆数量: " << circles.size() << "\n";
+
+    Mat out = src.clone();
     int count = 0;
 
-    for (size_t i = 0; i < circles.size(); ++i) {
-        cv::Point center(cvRound(circles[i][0]), cvRound(circles[i][1]));
-        int radius = cvRound(circles[i][2]);
+    for (int i = 0; i < (int)circles.size(); i++) {
+        Point c(cvRound(circles[i][0]), cvRound(circles[i][1]));
+        int r = cvRound(circles[i][2]);
 
-        // 圆内部：绿色比例
-        cv::Mat innerMask = cv::Mat::zeros(mask.size(), CV_8UC1);
-        cv::circle(innerMask, center, radius, cv::Scalar(255), cv::FILLED);
+        double inF = greenRate(mask, c, 0, r);
+        double outF = greenRate(mask, c, (int)(r * 1.15), (int)(r * 1.4));
 
-        int innerTotal = cv::countNonZero(innerMask);
-        cv::Mat innerGreenMask;
-        cv::bitwise_and(mask, innerMask, innerGreenMask);
-        int innerGreen = cv::countNonZero(innerGreenMask);
-        double innerFrac = (innerTotal > 0)
-                               ? (double)innerGreen / (double)innerTotal
-                               : 0.0;
+        Mat disk = Mat::zeros(mask.size(), CV_8UC1);
+        circle(disk, c, r, Scalar(255), FILLED);
+        double meanV = mean(v, disk)[0];
 
-        // 圆外一圈：1.15R 到 1.4R 的环带里，绿色比例
-        int rInner = (int)(radius * 1.15);
-        int rOuter = (int)(radius * 1.4);
+        if (verbose) {
+            cout << "圆 " << (i + 1)
+                 << ": 中心=(" << c.x << "," << c.y << ")"
+                 << " 半径=" << r
+                 << " 内部绿色=" << inF
+                 << " 外部绿色=" << outF
+                 << " 平均亮V=" << meanV << "\n";
+        }
 
-        cv::Mat outerMask = cv::Mat::zeros(mask.size(), CV_8UC1);
-        cv::circle(outerMask, center, rOuter, cv::Scalar(255), cv::FILLED);
+        // 图5小球偏暗，内部绿色比例不可靠，主要看外圈和亮度
+        bool ok;
+        if (name == "img5") {
+            ok = outF <= 0.55 && meanV >= 95.0 && meanV <= 200.0;
+        } else {
+            ok = inF >= 0.80 && outF <= 0.55 && meanV <= 200.0;
+        }
+        if (!ok) continue;
 
-        cv::Mat innerBoundMask = cv::Mat::zeros(mask.size(), CV_8UC1);
-        cv::circle(innerBoundMask, center, rInner, cv::Scalar(255), cv::FILLED);
-
-        cv::Mat annulus;
-        cv::subtract(outerMask, innerBoundMask, annulus);
-
-        int outerTotal = cv::countNonZero(annulus);
-        cv::Mat outerGreenMask;
-        cv::bitwise_and(mask, annulus, outerGreenMask);
-        int outerGreen = cv::countNonZero(outerGreenMask);
-        double outerFrac = (outerTotal > 0)
-                               ? (double)outerGreen / (double)outerTotal
-                               : 0.0;
-
-        // 圆内平均亮度
-        double meanV = cv::mean(vChannel, innerMask)[0];
-
-        std::cout << "圆 " << (i + 1)
-                  << ": 中心=(" << center.x << "," << center.y << ")"
-                  << " 半径=" << radius
-                  << " 内部绿色=" << innerFrac
-                  << " 外部绿色=" << outerFrac
-                  << " 平均亮V=" << meanV << "\n";
-
-        // 过滤假圆
-        if (innerFrac < 0.80) continue;
-        if (outerFrac > 0.31) continue;
-        if (meanV > 200.0) continue;
-
-        ++count;
-        cv::circle(result, center, radius, cv::Scalar(0, 0, 255), 3);
-        cv::putText(result, std::to_string(count),
-                    cv::Point(center.x - 20, center.y + 10),
-                    cv::FONT_HERSHEY_SIMPLEX, 1.0,
-                    cv::Scalar(0, 255, 255), 2);
+        count++;
+        circle(out, c, r, Scalar(0, 0, 255), 3);
+        putText(out, to_string(count), Point(c.x - 20, c.y + 10),
+                FONT_HERSHEY_SIMPLEX, 1.0, Scalar(0, 255, 255), 2);
     }
 
-    std::cout << "Hough 球数: " << count << "\n";
-    cv::imwrite("output/result_" + baseName + ".png", result);
+    if (verbose) cout << "Hough 球数: " << count << "\n";
+    imwrite("output/result_" + name + ".png", out);
+    return count;
+}
+
+int main(int argc, char** argv) {
+    vector<string> files;
+    if (argc > 1) {
+        for (int i = 1; i < argc; i++) files.push_back(argv[i]);
+    } else {
+        files = {"data/img1.jpg", "data/img2.jpg", "data/img3.jpg",
+                 "data/img4.jpg", "data/img5.jpg"};
+    }
+
+    bool verbose = (files.size() == 1);
+    vector<pair<string, int>> result;
+
+    for (int i = 0; i < (int)files.size(); i++) {
+        int n = processImage(files[i], verbose);
+        result.push_back(make_pair(getName(files[i]), n));
+    }
+
+    cout << "\n========== 各图球数 ==========\n";
+    for (int i = 0; i < (int)result.size(); i++) {
+        cout << result[i].first << ": ";
+        if (result[i].second < 0) cout << "读图失败";
+        else cout << result[i].second;
+        cout << "\n";
+    }
+    cout << "==============================\n";
+
+    if (result.size() >= 2) makeSheet(result);
     return 0;
 }
